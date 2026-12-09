@@ -140,6 +140,18 @@ def is_auth_or_billing_error(exc: Exception) -> bool:
     return any(m in err_str for m in auth_markers)
 
 
+def is_zero_quota_error(exc: Exception) -> bool:
+    """Return True when the API rejects a model/key with zero quota (e.g. Free Tier limit: 0)."""
+    err_str = str(exc).lower()
+    has_zero_limit = bool(re.search(r"limit\s*[:=]\s*0\b", err_str))
+    if not has_zero_limit:
+        return False
+    return any(
+        marker in err_str
+        for marker in ("quota", "resource_exhausted", "429", "free_tier", "freetier", "rate limit")
+    )
+
+
 def is_model_not_found_error(exc: Exception) -> bool:
     """Return True when the target model does not exist or has been deprecated (404)."""
     err_str = str(exc).lower()

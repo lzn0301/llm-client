@@ -14,7 +14,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 DEFAULT_REGISTRY: Dict[str, Any] = {
-    "version": "2026-11-14",
+    "version": "2026-12-09",
     "tiers": {
         "lite": [
             "gemini-3.5-flash-lite",
@@ -38,16 +38,19 @@ DEFAULT_REGISTRY: Dict[str, Any] = {
             "deepseek-chat",
         ],
         "image": [
+            "gemini-nano-banana-3",
             "gemini-nano-banana-2.1",
             "gemini-3.1-flash-lite-image",
             "gemini-3-pro-image",
         ],
         "image_lite": [
             "gemini-3.1-flash-lite-image",
+            "gemini-nano-banana-3",
             "gemini-nano-banana-2.1",
         ],
         "image_pro": [
             "gemini-3-pro-image",
+            "gemini-nano-banana-3",
             "gemini-nano-banana-2.1",
         ],
     },

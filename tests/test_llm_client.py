@@ -8,12 +8,14 @@ import httpx
 import pytest
 
 from llm_client import (
+    ImageGenerationResult,
     LLMClient,
     ModelRegistry,
     UsageRecord,
     clean_json_text,
     extract_json_block,
     is_retriable_error,
+    is_zero_quota_error,
     parse_api_key_list,
     sanitize_api_key,
 )
@@ -110,7 +112,8 @@ def test_registry_resolution_and_remote_override():
 
     # Image tier excludes text-only cross-provider models
     img_candidates = registry.resolve_candidates(tier="image", include_cross_provider=False)
-    assert img_candidates[0] == "gemini-nano-banana-2.1"
+    assert img_candidates[0] == "gemini-nano-banana-3"
+    assert "gemini-nano-banana-2.1" in img_candidates
     assert all(not c.startswith("deepseek") for c in img_candidates)
 
     # Remote registry override with mocked httpx response
@@ -254,7 +257,7 @@ def test_generate_images_and_image_fallback():
     mock_genai_client = MagicMock()
 
     def _side_effect(model, contents, config):
-        if model == "gemini-nano-banana-2.1":
+        if model == "gemini-nano-banana-3":
             raise RuntimeError("503 UNAVAILABLE")
         return _DummyResponse(text=None, image_bytes=b"\x89PNG\r\nfake")
 
@@ -263,7 +266,7 @@ def test_generate_images_and_image_fallback():
 
     img_bytes = client.generate_image("A serene jade bracelet", step_name="hero_img")
     assert img_bytes == b"\x89PNG\r\nfake"
-    assert recorded[-1].model == "gemini-3.1-flash-lite-image"
+    assert recorded[-1].model == "gemini-nano-banana-2.1"
     assert recorded[-1].image_count == 1
     last_cfg = mock_genai_client.models.generate_content.call_args.kwargs["config"]
     assert last_cfg.http_options.timeout == 90000
@@ -450,3 +453,436 @@ def test_chat_session_key_tier_failover():
     resp = chat.send_message("Hello")
     assert resp.text == "paid chat reply ok"
     assert chat.key_tier == "paid"
+
+
+def test_generate_image_reference_images_and_contents(tmp_path):
+    from google.genai import types
+
+    img_a = tmp_path / "ref_a.png"
+    img_a.write_bytes(b"\x89PNG\r\n\x1a\nfake_png")
+    img_b_bytes = b"\xff\xd8\xff\xe0fake_jpg"
+    raw_part = types.Part.from_bytes(data=b"RIFF1234WEBPfake", mime_type="image/webp")
+
+    client = LLMClient(api_key="test-key", fallback_api_key="", retry_backoff_s=0)
+    mock_genai_client = MagicMock()
+    mock_genai_client.models.generate_content.return_value = _DummyResponse(
+        text="refined",
+        image_bytes=b"\x89PNG\r\n\x1a\nresult",
+    )
+    client.client = mock_genai_client
+
+    # Sequence of mixed reference types: Path, bytes, (bytes, mime), Part
+    out = client.generate_image(
+        "Combine these references",
+        reference_images=[img_a, img_b_bytes, (b"raw_gif", "image/gif"), raw_part],
+        aspect_ratio=None,
+        image_size=None,
+    )
+    assert out == b"\x89PNG\r\n\x1a\nresult"
+
+    call_kwargs = mock_genai_client.models.generate_content.call_args.kwargs
+    sent_contents = call_kwargs["contents"]
+    assert isinstance(sent_contents, list)
+    assert len(sent_contents) == 5
+    assert sent_contents[0].inline_data.mime_type == "image/png"
+    assert sent_contents[1].inline_data.mime_type == "image/jpeg"
+    assert sent_contents[2].inline_data.mime_type == "image/gif"
+    assert sent_contents[3] is raw_part
+    assert sent_contents[4] == "Combine these references"
+    # None aspect_ratio and image_size omit image_config
+    assert call_kwargs["config"].image_config is None
+
+    # Single Path passed directly (must not iterate characters)
+    client.generate_image("Edit single ref", reference_images=img_a)
+    single_contents = mock_genai_client.models.generate_content.call_args.kwargs["contents"]
+    assert len(single_contents) == 2
+    assert single_contents[0].inline_data.data == b"\x89PNG\r\n\x1a\nfake_png"
+
+    # Explicit contents passthrough
+    custom_contents = ["step1", raw_part]
+    client.generate_images(contents=custom_contents)
+    assert mock_genai_client.models.generate_content.call_args.kwargs["contents"] is custom_contents
+
+    # Mutually exclusive contents + reference_images and missing file errors
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        client.generate_image("x", reference_images=[img_a], contents=["x"])
+    with pytest.raises(FileNotFoundError):
+        client.generate_image("x", reference_images=[tmp_path / "missing.png"])
+
+
+def test_generate_images_with_meta_and_strict_model():
+    client = LLMClient(
+        free_api_keys="free-key",
+        paid_api_key="paid-key",
+        routing_mode="free_first",
+        max_retries_per_model=1,
+        retry_backoff_s=0,
+    )
+    mock_free = MagicMock()
+    mock_paid = MagicMock()
+    client._gemini_entries[0]["client"] = mock_free
+    client.client = mock_free
+    client._gemini_entries[1]["client"] = mock_paid
+
+    # Non-strict image_pro falls back from gemini-3-pro-image to gemini-nano-banana-3
+    def _fallback_side_effect(model, contents, config):
+        if model == "gemini-3-pro-image":
+            raise RuntimeError("503 UNAVAILABLE")
+        resp = _DummyResponse(text="fallback note", image_bytes=b"\x89PNG\r\n\x1a\nfb")
+        resp.candidates[0].content.parts.insert(0, SimpleNamespace(text="fallback note", inline_data=None))
+        return resp
+
+    mock_free.models.generate_content.side_effect = _fallback_side_effect
+    meta_fb = client.generate_images_with_meta("Studio ring", model="image_pro", strict_model=False)
+    assert isinstance(meta_fb, ImageGenerationResult)
+    assert meta_fb.model == "gemini-nano-banana-3"
+    assert meta_fb.requested_model == "image_pro"
+    assert meta_fb.key_tier == "free"
+    assert meta_fb.fallback_used is True
+    assert meta_fb.text == "fallback note"
+    assert meta_fb.mime_types == ["image/png"]
+    assert client.last_usage is not None
+    assert client.last_usage.model == "gemini-nano-banana-3"
+
+    # Strict mode locks to gemini-3-pro-image and escalates across key tiers instead of downgrading model
+    mock_free.models.generate_content.reset_mock()
+    mock_free.models.generate_content.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED")
+    mock_paid.models.generate_content.return_value = _DummyResponse(text=None, image_bytes=b"\xff\xd8\xffpaid_pro")
+
+    meta_strict = client.generate_images_with_meta(
+        "Hero jade",
+        model="image_pro",
+        strict_model=True,
+    )
+    assert meta_strict.model == "gemini-3-pro-image"
+    assert meta_strict.key_tier == "paid"
+    assert meta_strict.fallback_used is False
+    assert meta_strict.mime_types == ["image/jpeg"]
+    free_called_models = [c.kwargs["model"] for c in mock_free.models.generate_content.call_args_list]
+    paid_called_models = [c.kwargs["model"] for c in mock_paid.models.generate_content.call_args_list]
+    assert free_called_models == ["gemini-3-pro-image"]
+    assert paid_called_models == ["gemini-3-pro-image"]
+
+    # Strict mode with concrete model fails fast if all keys fail that exact model (no downgrade)
+    mock_paid.models.generate_content.side_effect = RuntimeError("503 UNAVAILABLE")
+    with pytest.raises(RuntimeError, match="503 UNAVAILABLE"):
+        client.generate_image("Hero jade", model="gemini-3-pro-image", strict_model=True)
+    assert [c.kwargs["model"] for c in mock_paid.models.generate_content.call_args_list][-1] == "gemini-3-pro-image"
+
+
+def test_cli_single_batch_and_partial_failure(tmp_path, monkeypatch, capsys):
+    import json
+    from llm_client import cli
+
+    ref_file = tmp_path / "ref.jpg"
+    ref_file.write_bytes(b"\xff\xd8\xff\xe0ref")
+
+    fake_client = MagicMock()
+    monkeypatch.setattr(cli, "LLMClient", MagicMock(return_value=fake_client))
+
+    # 1. Single file output with explicit .png path
+    single_out = tmp_path / "single" / "hero.png"
+    fake_client.generate_images_with_meta.return_value = ImageGenerationResult(
+        images=[b"\x89PNG\r\n\x1a\nhero"],
+        model="gemini-3-pro-image",
+        requested_model="image_pro",
+        tier="image",
+        key_tier="paid",
+        fallback_used=False,
+        duration_s=1.25,
+        text="done",
+        mime_types=["image/png"],
+    )
+    rc = cli.main([
+        "Make hero shot",
+        "--refs",
+        str(ref_file),
+        "--model",
+        "image_pro",
+        "--strict",
+        "--aspect",
+        "4:5",
+        "--size",
+        "2K",
+        "--out",
+        str(single_out),
+        "--save-meta",
+    ])
+    assert rc == 0
+    assert single_out.read_bytes() == b"\x89PNG\r\n\x1a\nhero"
+    meta_json = json.loads(single_out.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta_json["model"] == "gemini-3-pro-image"
+    assert meta_json["key_tier"] == "paid"
+    assert fake_client.generate_images_with_meta.call_args.kwargs["strict_model"] is True
+    assert fake_client.generate_images_with_meta.call_args.kwargs["aspect_ratio"] == "4:5"
+
+    # 2. Batch n=3 with 1 partial failure -> remaining 2 still saved, exit code 1
+    batch_dir = tmp_path / "batch_out"
+
+    def _batch_side_effect(*args, **kwargs):
+        if kwargs.get("step_name") == "cli_image_02":
+            raise RuntimeError("transient failure on #2")
+        return ImageGenerationResult(
+            images=[b"\xff\xd8\xff\xe0ok"],
+            model="gemini-nano-banana-2.1",
+            requested_model=None,
+            tier="image",
+            key_tier="free",
+            fallback_used=False,
+            duration_s=0.5,
+            mime_types=["image/jpeg"],
+        )
+
+    fake_client.generate_images_with_meta.side_effect = _batch_side_effect
+    rc_batch = cli.main([
+        "Batch prompt",
+        "--n",
+        "3",
+        "--concurrency",
+        "2",
+        "--out",
+        str(batch_dir),
+        "--prefix",
+        "card",
+    ])
+    assert rc_batch == 1
+    assert (batch_dir / "card_01.jpg").is_file()
+    assert not (batch_dir / "card_02.jpg").exists()
+    assert (batch_dir / "card_03.jpg").is_file()
+    captured = capsys.readouterr()
+    assert "Summary: 2/3 succeeded, 1 failed." in captured.out
+
+
+def test_zero_quota_error_fast_escalates_from_free_to_paid():
+    err = RuntimeError(
+        "429 RESOURCE_EXHAUSTED: Quota exceeded for metric: "
+        "generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-nano-banana-3"
+    )
+    assert is_zero_quota_error(err) is True
+    assert is_zero_quota_error(RuntimeError("429 RESOURCE_EXHAUSTED: rate limit exceeded, limit: 15")) is False
+
+    recorded: list[UsageRecord] = []
+    client = LLMClient(
+        free_api_keys="free-key",
+        paid_api_key="paid-key",
+        routing_mode="free_first",
+        max_retries_per_model=3,
+        retry_backoff_s=0,
+        usage_callback=recorded.append,
+    )
+    mock_free = MagicMock()
+    mock_paid = MagicMock()
+    client._gemini_entries[0]["client"] = mock_free
+    client.client = mock_free
+    client._gemini_entries[1]["client"] = mock_paid
+
+    mock_free.models.generate_content.side_effect = err
+    mock_paid.models.generate_content.return_value = _DummyResponse(text=None, image_bytes=b"\x89PNG\r\n\x1a\nnb3")
+
+    res = client.generate_images_with_meta("Minimalist jade ring")
+    assert res.model == "gemini-nano-banana-3"
+    assert res.key_tier == "paid"
+    assert res.fallback_used is False
+    # Must NOT retry or downgrade to older models on the free key once limit: 0 is seen
+    assert mock_free.models.generate_content.call_count == 1
+    assert mock_paid.models.generate_content.call_count == 1
+    assert recorded[-1].model == "gemini-nano-banana-3"
+    assert recorded[-1].metadata.get("key_tier") == "paid"
+
+
+def test_nano_banana_3_interactions_transparent_upscale_svg_and_layers(tmp_path):
+    import base64
+
+    recorded: list[UsageRecord] = []
+    client = LLMClient(
+        api_key="paid-key",
+        fallback_api_key="",
+        image_timeout_ms=120000,
+        max_retries_per_model=1,
+        retry_backoff_s=0,
+        usage_callback=recorded.append,
+    )
+    mock_genai = MagicMock()
+    client.client = mock_genai
+
+    def _make_interaction(step_items, *, inter_id="inter_123"):
+        steps = [SimpleNamespace(type="thought", content=None)]
+        for items in step_items:
+            steps.append(SimpleNamespace(type="model_output", content=items))
+        return SimpleNamespace(
+            id=inter_id,
+            status="completed",
+            steps=steps,
+            usage=SimpleNamespace(
+                total_input_tokens=20,
+                total_output_tokens=1120,
+                total_cached_tokens=0,
+                total_thought_tokens=300,
+            ),
+        )
+
+    # 1. Native transparent PNG via Interactions API v1beta
+    png_bytes = b"\x89PNG\r\n\x1a\nrgba_pendant"
+    mock_genai.interactions.create.return_value = _make_interaction([
+        [SimpleNamespace(type="image", data=base64.b64encode(png_bytes).decode("ascii"), mime_type="image/png", text=None)]
+    ])
+    res_t = client.generate_images_with_meta(
+        "Gold lotus pendant",
+        background="transparent",
+        image_size="1K",
+        step_name="transparent_test",
+    )
+    assert res_t.images == [png_bytes]
+    assert res_t.mime_types == ["image/png"]
+    assert res_t.interaction_id == "inter_123"
+    kw = mock_genai.interactions.create.call_args.kwargs
+    assert kw["api_version"] == "v1beta"
+    assert kw["model"] == "gemini-nano-banana-3"
+    assert kw["store"] is False
+    assert kw["timeout"] == 120.0
+    assert kw["response_format"] == {
+        "type": "image",
+        "aspect_ratio": "1:1",
+        "image_size": "1K",
+        "background": "transparent",
+        "mime_type": "image/png",
+    }
+    assert recorded[-1].input_tokens == 20
+    assert recorded[-1].output_tokens == 1120
+    assert recorded[-1].thinking_tokens == 300
+
+    # 2. Upscale helper (preserves source alpha, omits background and aspect_ratio)
+    src_file = tmp_path / "src.png"
+    src_file.write_bytes(png_bytes)
+    upscaled_bytes = b"\x89PNG\r\n\x1a\n2k_pendant"
+    mock_genai.interactions.create.return_value = _make_interaction([
+        [SimpleNamespace(type="image", data=base64.b64encode(upscaled_bytes).decode("ascii"), mime_type="image/png", text=None)]
+    ])
+    res_up = client.upscale_image(src_file, image_size="2K")
+    assert res_up.images == [upscaled_bytes]
+    up_kw = mock_genai.interactions.create.call_args.kwargs
+    assert up_kw["generation_config"] == {"image_config": {"task": "upscale"}}
+    assert "background" not in up_kw["response_format"]
+    assert "aspect_ratio" not in up_kw["response_format"]
+    assert up_kw["response_format"]["image_size"] == "2K"
+    assert up_kw["input"][0]["type"] == "image"
+    assert up_kw["input"][0]["mime_type"] == "image/png"
+
+    # Explicit background='transparent' with task='upscale' must be stripped to avoid API 400
+    client.generate_images_with_meta(
+        reference_images=[src_file],
+        aspect_ratio=None,
+        image_size="4K",
+        task="upscale",
+        background="transparent",
+    )
+    stripped_kw = mock_genai.interactions.create.call_args.kwargs
+    assert "background" not in stripped_kw["response_format"]
+
+    # 3. Layered SVG helper extracts both SVG and raster preview across multiple steps
+    svg_raw = b'<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg"><text>ZENIORA</text></svg>'
+    preview_raw = b"\x89PNG\r\n\x1a\npreview_png"
+    mock_genai.interactions.create.return_value = _make_interaction([
+        [SimpleNamespace(type="image", data=base64.b64encode(svg_raw).decode("ascii"), mime_type="image/svg+xml", text=None)],
+        [SimpleNamespace(type="image", data=base64.b64encode(preview_raw).decode("ascii"), mime_type="image/png", text=None)],
+    ])
+    res_svg = client.generate_svg_layers("Luxury badge")
+    assert len(res_svg.images) == 2
+    assert res_svg.mime_types == ["image/svg+xml", "image/png"]
+    assert res_svg.svg_bytes == svg_raw
+    assert "<text>ZENIORA</text>" in (res_svg.svg_text or "")
+    assert mock_genai.interactions.create.call_args.kwargs["generation_config"] == {
+        "image_config": {"task": "svg_layering"}
+    }
+
+    # 4. Layer decomposition helper supports both image path and text prompt
+    layer_bg = b"\x89PNG\r\n\x1a\nlayer_bg"
+    layer_fg = b"\x89PNG\r\n\x1a\nlayer_fg"
+    mock_genai.interactions.create.return_value = _make_interaction([
+        [SimpleNamespace(type="image", data=base64.b64encode(layer_bg).decode("ascii"), mime_type="image/png", text=None)],
+        [SimpleNamespace(type="image", data=base64.b64encode(layer_fg).decode("ascii"), mime_type="image/png", text=None)],
+    ])
+    res_layers = client.decompose_layers(src_file)
+    assert res_layers.images == [layer_bg, layer_fg]
+    layer_kw = mock_genai.interactions.create.call_args.kwargs
+    assert layer_kw["response_format"]["background"] == "transparent"
+    assert layer_kw["input"][0]["type"] == "image"
+    assert layer_kw["input"][1]["type"] == "text"
+
+    # 5. Custom pixel size omits aspect_ratio; invalid background/task raise ValueError
+    client.generate_images_with_meta("Custom size", image_size="1024x1024", aspect_ratio="1:1", use_interactions=True)
+    assert "aspect_ratio" not in mock_genai.interactions.create.call_args.kwargs["response_format"]
+    with pytest.raises(ValueError, match="Unsupported background"):
+        client.generate_images_with_meta("x", background="checkerboard")
+    with pytest.raises(ValueError, match="Unsupported image task"):
+        client.generate_images_with_meta("x", task="magic")
+
+
+def test_cli_nano_banana_3_flags_and_svg_output(tmp_path, monkeypatch):
+    from llm_client import cli
+
+    src_png = tmp_path / "input.png"
+    src_png.write_bytes(b"\x89PNG\r\n\x1a\ninput")
+
+    fake_client = MagicMock()
+    monkeypatch.setattr(cli, "LLMClient", MagicMock(return_value=fake_client))
+
+    # 1. Upscale without prompt, auto-omits aspect_ratio
+    out_up = tmp_path / "upscaled.png"
+    fake_client.generate_images_with_meta.return_value = ImageGenerationResult(
+        images=[b"\x89PNG\r\n\x1a\n2k"],
+        model="gemini-nano-banana-3",
+        key_tier="paid",
+        mime_types=["image/png"],
+    )
+    rc_up = cli.main(["--refs", str(src_png), "--task", "upscale", "--size", "2K", "--out", str(out_up)])
+    assert rc_up == 0
+    assert out_up.read_bytes() == b"\x89PNG\r\n\x1a\n2k"
+    up_args = fake_client.generate_images_with_meta.call_args
+    assert up_args.args[0] is None
+    assert up_args.kwargs["task"] == "upscale"
+    assert up_args.kwargs["aspect_ratio"] is None
+    assert up_args.kwargs["image_size"] == "2K"
+
+    # 2. SVG layering saves both .svg and .png preview
+    svg_dir = tmp_path / "svg_out"
+    svg_data = b'<?xml version="1.0"?><svg></svg>'
+    fake_client.generate_images_with_meta.return_value = ImageGenerationResult(
+        images=[svg_data, b"\x89PNG\r\n\x1a\nprev"],
+        model="gemini-nano-banana-3",
+        key_tier="paid",
+        mime_types=["image/svg+xml", "image/png"],
+    )
+    rc_svg = cli.main([
+        "Promo badge",
+        "--task",
+        "svg_layering",
+        "--out",
+        str(svg_dir),
+        "--prefix",
+        "badge",
+    ])
+    assert rc_svg == 0
+    assert (svg_dir / "badge_01_01.svg").read_bytes() == svg_data
+    assert (svg_dir / "badge_01_02.png").read_bytes() == b"\x89PNG\r\n\x1a\nprev"
+
+    # 3. Transparent 8K flags forwarded properly
+    out_trans = tmp_path / "pendant.png"
+    fake_client.generate_images_with_meta.return_value = ImageGenerationResult(
+        images=[b"\x89PNG\r\n\x1a\nrgba"],
+        model="gemini-nano-banana-3",
+        key_tier="paid",
+        mime_types=["image/png"],
+    )
+    rc_trans = cli.main([
+        "Gold pendant",
+        "--background",
+        "transparent",
+        "--size",
+        "8K",
+        "--out",
+        str(out_trans),
+    ])
+    assert rc_trans == 0
+    assert fake_client.generate_images_with_meta.call_args.kwargs["background"] == "transparent"
+    assert fake_client.generate_images_with_meta.call_args.kwargs["image_size"] == "8K"

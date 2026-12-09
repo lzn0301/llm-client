@@ -3,9 +3,12 @@
 import base64
 import json
 import logging
+import mimetypes
 import random
+import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
@@ -19,6 +22,7 @@ from llm_client.utils import (
     is_model_not_found_error,
     is_retriable_error,
     is_thinking_unsupported_error,
+    is_zero_quota_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,6 +44,36 @@ class UsageRecord:
     success: bool = True
     error: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ImageGenerationResult:
+    """Structured result returned by generate_images_with_meta() and Nano Banana helpers."""
+
+    images: List[bytes]
+    model: str
+    requested_model: Optional[str] = None
+    tier: str = "image"
+    key_tier: str = "default"
+    fallback_used: bool = False
+    duration_s: float = 0.0
+    text: str = ""
+    mime_types: List[str] = field(default_factory=list)
+    interaction_id: Optional[str] = None
+
+    @property
+    def svg_bytes(self) -> Optional[bytes]:
+        """Return the first SVG asset bytes when task='svg_layering' returned image/svg+xml."""
+        for data, mime in zip(self.images, self.mime_types):
+            if mime and mime.lower().split(";")[0].strip() == "image/svg+xml":
+                return data
+        return None
+
+    @property
+    def svg_text(self) -> Optional[str]:
+        """Return the first SVG asset decoded as UTF-8 text, if present."""
+        raw = self.svg_bytes
+        return raw.decode("utf-8", errors="replace") if raw is not None else None
 
 
 class ChatSessionWrapper:
@@ -232,6 +266,7 @@ class LLMClient:
         self.retry_backoff_s = float(retry_backoff_s)
         self.usage_callback = usage_callback
         self.mock_handler = mock_handler
+        self.last_usage: Optional[UsageRecord] = None
 
         self.registry = registry or ModelRegistry(
             registry_url=creds.registry_url,
@@ -249,9 +284,15 @@ class LLMClient:
             from google import genai
             from google.genai import types
 
+            http_opts_kwargs: Dict[str, Any] = {"timeout": self.timeout_ms}
+            if hasattr(types, "HttpRetryOptions"):
+                # Disable hidden SDK-level retries (which may sleep on long Retry-After headers)
+                # so LLMClient controls retries, model fallback, and free->paid key escalation.
+                http_opts_kwargs["retry_options"] = types.HttpRetryOptions(attempts=1)
+
             return genai.Client(
                 api_key=key,
-                http_options=types.HttpOptions(timeout=self.timeout_ms),
+                http_options=types.HttpOptions(**http_opts_kwargs),
             )
         except Exception as e:
             logger.error(f"Failed to initialize Google GenAI client: {e}")
@@ -303,6 +344,7 @@ class LLMClient:
         time.sleep(delay)
 
     def _emit_usage(self, record: UsageRecord) -> None:
+        self.last_usage = record
         if not self.usage_callback:
             return
         try:
@@ -333,6 +375,13 @@ class LLMClient:
             output_tokens = getattr(usage, "candidates_token_count", 0) or 0
             cached_tokens = getattr(usage, "cached_content_token_count", 0) or 0
             thinking_tokens = getattr(usage, "thoughts_token_count", 0) or 0
+        else:
+            inter_usage = getattr(response, "usage", None)
+            if inter_usage is not None:
+                input_tokens = getattr(inter_usage, "total_input_tokens", 0) or 0
+                output_tokens = getattr(inter_usage, "total_output_tokens", 0) or 0
+                cached_tokens = getattr(inter_usage, "total_cached_tokens", 0) or 0
+                thinking_tokens = getattr(inter_usage, "total_thought_tokens", 0) or 0
 
         if input_tokens == 0 and prompt_text:
             input_tokens = max(1, len(prompt_text) // 4)
@@ -857,44 +906,475 @@ class LLMClient:
                 return json.loads(block)
             raise
 
-    def generate_images(
+    @staticmethod
+    def _sniff_image_mime_type(data: bytes, path: Optional[Path] = None) -> str:
+        """Infer image MIME type from magic bytes, falling back to file suffix or image/png."""
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        head = data[:256].lstrip()
+        if head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head.lower()):
+            return "image/svg+xml"
+        if path is not None:
+            if path.suffix.lower() == ".svg":
+                return "image/svg+xml"
+            guessed, _ = mimetypes.guess_type(str(path))
+            if guessed and guessed.startswith("image/"):
+                return guessed
+            return "image/jpeg"
+        return "image/png"
+
+    @staticmethod
+    def _normalize_image_background(background: Optional[Any]) -> Optional[str]:
+        if background is None:
+            return None
+        val = getattr(background, "value", background)
+        norm = str(val).strip().lower()
+        if not norm or norm == "background_unspecified":
+            return None
+        if norm not in {"auto", "transparent", "opaque"}:
+            raise ValueError(f"Unsupported background mode: {background!r}. Expected 'auto', 'transparent', or 'opaque'.")
+        return norm
+
+    @staticmethod
+    def _normalize_image_task(task: Optional[Any]) -> Optional[str]:
+        if task is None:
+            return None
+        val = getattr(task, "value", task)
+        norm = str(val).strip().lower()
+        if not norm or norm == "task_unspecified":
+            return None
+        if norm not in {"upscale", "svg_layering"}:
+            raise ValueError(f"Unsupported image task: {task!r}. Expected 'upscale' or 'svg_layering'.")
+        return norm
+
+    @staticmethod
+    def _is_custom_pixel_size(image_size: Optional[str]) -> bool:
+        return bool(image_size and re.fullmatch(r"\d+x\d+", image_size.strip().lower()))
+
+    @classmethod
+    def _normalize_reference_items(cls, reference_images: Optional[Sequence[Any]]) -> List[Any]:
+        if not reference_images:
+            return []
+        if isinstance(reference_images, (str, Path, bytes, bytearray, dict)) or not isinstance(
+            reference_images, Sequence
+        ):
+            return [reference_images]
+        if (
+            isinstance(reference_images, tuple)
+            and len(reference_images) == 2
+            and isinstance(reference_images[0], (bytes, bytearray))
+            and isinstance(reference_images[1], str)
+        ):
+            return [reference_images]
+        return list(reference_images)
+
+    @classmethod
+    def _build_image_contents(
+        cls,
+        prompt: Optional[str],
+        reference_images: Optional[Sequence[Any]],
+        contents: Optional[Any],
+    ) -> Any:
+        """Build Gemini generate_content contents payload from prompt, reference_images, or explicit contents."""
+        if contents is not None:
+            if reference_images is not None:
+                raise ValueError("Cannot specify both 'contents' and 'reference_images'.")
+            return contents
+
+        if prompt is None and not reference_images:
+            raise ValueError("Either 'prompt' or 'contents' must be provided.")
+
+        if not reference_images:
+            return prompt
+
+        from google.genai import types
+
+        items = cls._normalize_reference_items(reference_images)
+        parts: List[Any] = []
+        for item in items:
+            if isinstance(item, (str, Path)):
+                img_path = Path(item)
+                if not img_path.is_file():
+                    raise FileNotFoundError(f"Reference image not found: {img_path}")
+                raw = img_path.read_bytes()
+                mime = cls._sniff_image_mime_type(raw, path=img_path)
+                parts.append(types.Part.from_bytes(data=raw, mime_type=mime))
+            elif isinstance(item, (bytes, bytearray)):
+                raw = bytes(item)
+                mime = cls._sniff_image_mime_type(raw)
+                parts.append(types.Part.from_bytes(data=raw, mime_type=mime))
+            elif (
+                isinstance(item, tuple)
+                and len(item) == 2
+                and isinstance(item[0], (bytes, bytearray))
+                and isinstance(item[1], str)
+            ):
+                parts.append(types.Part.from_bytes(data=bytes(item[0]), mime_type=item[1]))
+            else:
+                parts.append(item)
+
+        if prompt:
+            parts.append(prompt)
+        return parts
+
+    @classmethod
+    def _build_interaction_image_input(
+        cls,
+        prompt: Optional[str],
+        reference_images: Optional[Sequence[Any]],
+        contents: Optional[Any],
+    ) -> Any:
+        """Build Gemini Interactions API input payload from prompt, reference_images, or explicit contents."""
+        if contents is not None:
+            if reference_images is not None:
+                raise ValueError("Cannot specify both 'contents' and 'reference_images'.")
+            return contents
+
+        if prompt is None and not reference_images:
+            raise ValueError("Either 'prompt', 'reference_images', or 'contents' must be provided.")
+
+        if not reference_images:
+            return prompt
+
+        items = cls._normalize_reference_items(reference_images)
+        blocks: List[Dict[str, Any]] = []
+        for item in items:
+            if isinstance(item, (str, Path)):
+                img_path = Path(item)
+                if not img_path.is_file():
+                    raise FileNotFoundError(f"Reference image not found: {img_path}")
+                raw = img_path.read_bytes()
+                mime = cls._sniff_image_mime_type(raw, path=img_path)
+                blocks.append({
+                    "type": "image",
+                    "data": base64.b64encode(raw).decode("ascii"),
+                    "mime_type": mime,
+                })
+            elif isinstance(item, (bytes, bytearray)):
+                raw = bytes(item)
+                mime = cls._sniff_image_mime_type(raw)
+                blocks.append({
+                    "type": "image",
+                    "data": base64.b64encode(raw).decode("ascii"),
+                    "mime_type": mime,
+                })
+            elif (
+                isinstance(item, tuple)
+                and len(item) == 2
+                and isinstance(item[0], (bytes, bytearray))
+                and isinstance(item[1], str)
+            ):
+                blocks.append({
+                    "type": "image",
+                    "data": base64.b64encode(bytes(item[0])).decode("ascii"),
+                    "mime_type": item[1],
+                })
+            elif isinstance(item, dict):
+                blocks.append(item)
+            else:
+                inline = getattr(item, "inline_data", None)
+                raw_data = getattr(inline, "data", None) if inline is not None else None
+                if raw_data is not None:
+                    b64 = raw_data if isinstance(raw_data, str) else base64.b64encode(bytes(raw_data)).decode("ascii")
+                    mime = getattr(inline, "mime_type", None) or (
+                        cls._sniff_image_mime_type(bytes(raw_data)) if isinstance(raw_data, (bytes, bytearray)) else "image/png"
+                    )
+                    blocks.append({"type": "image", "data": b64, "mime_type": mime})
+                else:
+                    blocks.append({"type": "text", "text": str(item)})
+
+        if prompt:
+            blocks.append({"type": "text", "text": prompt})
+        return blocks
+
+    @classmethod
+    def _extract_interaction_outputs(cls, interaction: Any) -> Tuple[List[bytes], List[str], List[str]]:
+        """Extract all image/SVG outputs and text notes across all model_output steps of an Interaction."""
+        images: List[bytes] = []
+        mime_types: List[str] = []
+        text_parts: List[str] = []
+
+        for step in getattr(interaction, "steps", None) or []:
+            step_type = getattr(step, "type", None)
+            if step_type is not None and step_type != "model_output":
+                continue
+            content = getattr(step, "content", None)
+            if not isinstance(content, list):
+                continue
+            for item in content:
+                item_text = getattr(item, "text", None)
+                if isinstance(item_text, str) and item_text.strip():
+                    text_parts.append(item_text.strip())
+                raw_data = getattr(item, "data", None)
+                if raw_data:
+                    if isinstance(raw_data, bytes):
+                        img_bytes = raw_data
+                    elif isinstance(raw_data, str):
+                        img_bytes = base64.b64decode(raw_data)
+                    else:
+                        continue
+                    images.append(img_bytes)
+                    item_mime = getattr(item, "mime_type", None)
+                    mime_types.append(item_mime or cls._sniff_image_mime_type(img_bytes))
+
+        if not images:
+            out_img = getattr(interaction, "output_image", None)
+            raw_data = getattr(out_img, "data", None) if out_img is not None else None
+            if raw_data:
+                img_bytes = raw_data if isinstance(raw_data, bytes) else base64.b64decode(raw_data)
+                images.append(img_bytes)
+                mime_types.append(getattr(out_img, "mime_type", None) or cls._sniff_image_mime_type(img_bytes))
+
+        if not text_parts:
+            out_text = getattr(interaction, "output_text", None)
+            if isinstance(out_text, str) and out_text.strip():
+                text_parts.append(out_text.strip())
+
+        return images, mime_types, text_parts
+
+    def _resolve_image_candidates(
         self,
-        prompt: str,
         *,
+        model: Optional[str],
+        tier: str,
+        strict_model: bool,
+    ) -> List[str]:
+        """Resolve ordered image model candidates, locking to primary model when strict_model=True."""
+        if not strict_model:
+            candidates = self.registry.resolve_candidates(
+                model=model,
+                tier=tier,
+                include_cross_provider=False,
+            )
+            return candidates or ["gemini-nano-banana-3", "gemini-nano-banana-2.1", "gemini-3.1-flash-lite-image"]
+
+        spec = normalize_model_name(model or "")
+        if not spec:
+            tier_candidates = self.registry.resolve_candidates(
+                model=None,
+                tier=tier,
+                include_cross_provider=False,
+            )
+            return tier_candidates[:1] if tier_candidates else ["gemini-nano-banana-3"]
+
+        parts = [normalize_model_name(p) for p in spec.split(",") if normalize_model_name(p)]
+        if len(parts) == 1 and parts[0].lower() in self.registry.tiers:
+            tier_candidates = self.registry.resolve_candidates(
+                model=parts[0].lower(),
+                tier=tier,
+                include_cross_provider=False,
+            )
+            return tier_candidates[:1] if tier_candidates else ["gemini-nano-banana-3"]
+
+        locked: List[str] = []
+        for part in parts:
+            if part.lower() in self.registry.tiers:
+                tier_candidates = self.registry.resolve_candidates(
+                    model=part.lower(),
+                    tier=tier,
+                    include_cross_provider=False,
+                )
+                if tier_candidates and tier_candidates[0] not in locked:
+                    locked.append(tier_candidates[0])
+            elif not is_cross_provider_model(part) and part not in locked:
+                locked.append(part)
+        return locked or ["gemini-nano-banana-3"]
+
+    def generate_images_with_meta(
+        self,
+        prompt: Optional[str] = None,
+        *,
+        reference_images: Optional[Sequence[Any]] = None,
+        contents: Optional[Any] = None,
         model: Optional[str] = None,
         tier: str = "image",
-        aspect_ratio: str = "1:1",
-        image_size: str = "1K",
+        strict_model: bool = False,
+        aspect_ratio: Optional[str] = "1:1",
+        image_size: Optional[str] = "1K",
+        background: Optional[str] = None,
+        task: Optional[str] = None,
+        output_mime_type: Optional[str] = None,
+        use_interactions: Optional[bool] = None,
+        store: bool = False,
+        previous_interaction_id: Optional[str] = None,
         response_modalities: Optional[List[str]] = None,
         config: Optional[Any] = None,
         max_retries: Optional[int] = None,
         timeout_ms: Optional[int] = None,
         step_name: str = "llm_generate_image",
-    ) -> List[bytes]:
-        """Generate images with timeout enforcement, model fallback, and key-pool failover."""
+    ) -> ImageGenerationResult:
+        """
+        Generate or edit images with reference image support, strict model locking, and metadata reporting.
+
+        Automatically routes to Gemini Interactions API (`v1beta`) when Nano Banana 3 advanced options
+        (`background`, `task`, `output_mime_type`, `previous_interaction_id`, or `use_interactions=True`)
+        are specified; otherwise uses `models.generate_content` for maximum backward compatibility.
+        """
         gemini_entries = self._iter_gemini_clients()
         if not gemini_entries:
             raise RuntimeError("Gemini client is not initialized (missing GEMINI_API_KEY / GOOGLE_API_KEY).")
 
-        from google.genai import types
+        norm_background = self._normalize_image_background(background)
+        norm_task = self._normalize_image_task(task)
+        norm_mime = output_mime_type.strip().lower() if isinstance(output_mime_type, str) and output_mime_type.strip() else None
+
+        if norm_task == "upscale" and norm_background is not None:
+            logger.warning(
+                f"[{step_name}] Ignoring background='{norm_background}' for task='upscale' "
+                "(Nano Banana 3 upscale preserves source alpha automatically and rejects explicit background)."
+            )
+            norm_background = None
+
+        if norm_background == "transparent" and norm_mime is None:
+            norm_mime = "image/png"
+
+        effective_aspect = None if self._is_custom_pixel_size(image_size) else aspect_ratio
+        should_use_interactions = bool(
+            use_interactions
+            or norm_background is not None
+            or norm_task is not None
+            or norm_mime is not None
+            or previous_interaction_id is not None
+        )
 
         effective_timeout_ms = int(timeout_ms if timeout_ms is not None else self.image_timeout_ms)
         retries_per_model = max(1, int(max_retries)) if max_retries is not None else self.max_retries_per_model
 
-        candidates = self.registry.resolve_candidates(
+        candidates = self._resolve_image_candidates(
             model=model,
             tier=tier,
-            include_cross_provider=False,
+            strict_model=strict_model,
         )
-        if not candidates:
-            candidates = ["gemini-nano-banana-2.1", "gemini-3.1-flash-lite-image"]
+        primary_model = candidates[0]
+
+        if should_use_interactions:
+            inter_input = self._build_interaction_image_input(prompt, reference_images, contents)
+            response_format: Dict[str, Any] = {"type": "image"}
+            if effective_aspect is not None:
+                response_format["aspect_ratio"] = effective_aspect
+            if image_size is not None:
+                response_format["image_size"] = image_size
+            if norm_background is not None:
+                response_format["background"] = norm_background
+            if norm_mime is not None:
+                response_format["mime_type"] = norm_mime
+
+            inter_gen_cfg: Dict[str, Any] = {}
+            if norm_task is not None:
+                inter_gen_cfg["image_config"] = {"task": norm_task}
+            if isinstance(config, dict):
+                inter_gen_cfg.update(config)
+
+            prompt_summary = prompt if isinstance(prompt, str) else str(inter_input)[:500]
+            last_err: Optional[Exception] = None
+            for idx, key_tier, client_obj in gemini_entries:
+                auth_failed_on_key = False
+                for model_name in candidates:
+                    if auth_failed_on_key:
+                        break
+                    for attempt in range(retries_per_model):
+                        t_start = time.time()
+                        try:
+                            create_kwargs: Dict[str, Any] = {
+                                "api_version": "v1beta",
+                                "model": model_name,
+                                "input": inter_input,
+                                "response_format": response_format,
+                                "store": store,
+                                "timeout": effective_timeout_ms / 1000.0,
+                            }
+                            if inter_gen_cfg:
+                                create_kwargs["generation_config"] = inter_gen_cfg
+                            if response_modalities:
+                                create_kwargs["response_modalities"] = [m.lower() for m in response_modalities]
+                            if previous_interaction_id:
+                                create_kwargs["previous_interaction_id"] = previous_interaction_id
+
+                            interaction = client_obj.interactions.create(**create_kwargs)
+                            duration = time.time() - t_start
+                            images, mime_types, text_parts = self._extract_interaction_outputs(interaction)
+                            if not images:
+                                raise ValueError(f"No image outputs returned from interaction model '{model_name}'.")
+
+                            output_text = "\n".join(text_parts).strip()
+                            self._emit_gemini_usage(
+                                step_name=step_name,
+                                model=model_name,
+                                prompt_text=prompt_summary,
+                                output_text=output_text,
+                                response=interaction,
+                                duration_s=duration,
+                                image_count=len(images),
+                                key_tier=key_tier,
+                            )
+                            return ImageGenerationResult(
+                                images=images,
+                                model=model_name,
+                                requested_model=model,
+                                tier=tier,
+                                key_tier=key_tier,
+                                fallback_used=(model_name != primary_model),
+                                duration_s=duration,
+                                text=output_text,
+                                mime_types=mime_types,
+                                interaction_id=getattr(interaction, "id", None) or None,
+                            )
+                        except Exception as exc:
+                            last_err = exc
+                            if is_auth_or_billing_error(exc):
+                                logger.warning(
+                                    f"[{step_name}] Image interaction auth/billing error on key tier '{key_tier}' ({model_name}): {exc}"
+                                )
+                                auth_failed_on_key = True
+                                break
+                            if is_zero_quota_error(exc):
+                                logger.warning(
+                                    f"[{step_name}] Image interaction zero quota on key tier '{key_tier}' ({model_name}): {exc}"
+                                )
+                                if key_tier == "free" and idx + 1 < len(gemini_entries):
+                                    auth_failed_on_key = True
+                                break
+                            if is_model_not_found_error(exc) or not is_retriable_error(exc):
+                                logger.warning(f"[{step_name}] Image interaction model '{model_name}' ({key_tier}) failed: {exc}")
+                                break
+                            logger.warning(
+                                f"[{step_name}] Image interaction error on '{model_name}' ({key_tier}, attempt {attempt + 1}/{retries_per_model}): {exc}"
+                            )
+                            if attempt + 1 < retries_per_model:
+                                self._sleep_backoff(attempt)
+
+                if idx + 1 < len(gemini_entries):
+                    logger.warning(
+                        f"[{step_name}] Image interaction failed on key tier '{key_tier}', switching to '{gemini_entries[idx + 1][1]}'."
+                    )
+
+            if last_err is not None:
+                raise last_err
+            raise RuntimeError("Failed to generate image via Interactions API from all candidate models and key tiers.")
+
+        from google.genai import types
+
+        actual_contents = self._build_image_contents(prompt, reference_images, contents)
+
+        image_cfg_kwargs: Dict[str, Any] = {}
+        if effective_aspect is not None:
+            image_cfg_kwargs["aspect_ratio"] = effective_aspect
+        if image_size is not None:
+            image_cfg_kwargs["image_size"] = image_size
 
         config_kwargs: Dict[str, Any] = {
             "response_modalities": response_modalities or ["IMAGE"],
-            "image_config": types.ImageConfig(aspect_ratio=aspect_ratio, image_size=image_size),
             "http_options": types.HttpOptions(timeout=effective_timeout_ms),
             "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
         }
+        if image_cfg_kwargs:
+            config_kwargs["image_config"] = types.ImageConfig(**image_cfg_kwargs)
         if isinstance(config, dict):
             config_kwargs.update(config)
             if "http_options" not in config_kwargs or config_kwargs["http_options"] is None:
@@ -904,7 +1384,8 @@ class LLMClient:
         if isinstance(gen_config, types.GenerateContentConfig) and gen_config.http_options is None:
             gen_config = gen_config.model_copy(update={"http_options": types.HttpOptions(timeout=effective_timeout_ms)})
 
-        last_err: Optional[Exception] = None
+        prompt_summary = prompt if isinstance(prompt, str) else str(actual_contents)[:500]
+        last_err = None
         for idx, key_tier, client_obj in gemini_entries:
             auth_failed_on_key = False
             for model_name in candidates:
@@ -915,38 +1396,59 @@ class LLMClient:
                     try:
                         response = client_obj.models.generate_content(
                             model=model_name,
-                            contents=prompt,
+                            contents=actual_contents,
                             config=gen_config,
                         )
                         duration = time.time() - t_start
 
                         images: List[bytes] = []
+                        mime_types: List[str] = []
+                        text_parts: List[str] = []
                         for cand in getattr(response, "candidates", None) or []:
                             content = getattr(cand, "content", None)
                             parts = getattr(content, "parts", None) or []
                             for part in parts:
+                                part_text = getattr(part, "text", None)
+                                if isinstance(part_text, str) and part_text.strip():
+                                    text_parts.append(part_text.strip())
                                 inline = getattr(part, "inline_data", None)
                                 raw_data = getattr(inline, "data", None) if inline else None
                                 if raw_data:
                                     if isinstance(raw_data, bytes):
-                                        images.append(raw_data)
+                                        img_bytes = raw_data
                                     elif isinstance(raw_data, str):
-                                        images.append(base64.b64decode(raw_data))
+                                        img_bytes = base64.b64decode(raw_data)
+                                    else:
+                                        continue
+                                    images.append(img_bytes)
+                                    part_mime = getattr(inline, "mime_type", None) if inline else None
+                                    mime_types.append(part_mime or self._sniff_image_mime_type(img_bytes))
 
                         if not images:
                             raise ValueError(f"No inline image bytes returned from model '{model_name}'.")
 
+                        output_text = "\n".join(text_parts).strip()
                         self._emit_gemini_usage(
                             step_name=step_name,
                             model=model_name,
-                            prompt_text=prompt,
-                            output_text="",
+                            prompt_text=prompt_summary,
+                            output_text=output_text,
                             response=response,
                             duration_s=duration,
                             image_count=len(images),
                             key_tier=key_tier,
                         )
-                        return images
+                        return ImageGenerationResult(
+                            images=images,
+                            model=model_name,
+                            requested_model=model,
+                            tier=tier,
+                            key_tier=key_tier,
+                            fallback_used=(model_name != primary_model),
+                            duration_s=duration,
+                            text=output_text,
+                            mime_types=mime_types,
+                        )
                     except Exception as exc:
                         last_err = exc
                         if is_auth_or_billing_error(exc):
@@ -954,6 +1456,13 @@ class LLMClient:
                                 f"[{step_name}] Image auth/billing error on key tier '{key_tier}' ({model_name}): {exc}"
                             )
                             auth_failed_on_key = True
+                            break
+                        if is_zero_quota_error(exc):
+                            logger.warning(
+                                f"[{step_name}] Image zero quota on key tier '{key_tier}' ({model_name}): {exc}"
+                            )
+                            if key_tier == "free" and idx + 1 < len(gemini_entries):
+                                auth_failed_on_key = True
                             break
                         if is_model_not_found_error(exc) or not is_retriable_error(exc):
                             logger.warning(f"[{step_name}] Image model '{model_name}' ({key_tier}) failed: {exc}")
@@ -973,14 +1482,69 @@ class LLMClient:
             raise last_err
         raise RuntimeError("Failed to generate image from all candidate image models and key tiers.")
 
-    def generate_image(
+    def generate_images(
         self,
-        prompt: str,
+        prompt: Optional[str] = None,
         *,
+        reference_images: Optional[Sequence[Any]] = None,
+        contents: Optional[Any] = None,
         model: Optional[str] = None,
         tier: str = "image",
-        aspect_ratio: str = "1:1",
-        image_size: str = "1K",
+        strict_model: bool = False,
+        aspect_ratio: Optional[str] = "1:1",
+        image_size: Optional[str] = "1K",
+        background: Optional[str] = None,
+        task: Optional[str] = None,
+        output_mime_type: Optional[str] = None,
+        use_interactions: Optional[bool] = None,
+        store: bool = False,
+        previous_interaction_id: Optional[str] = None,
+        response_modalities: Optional[List[str]] = None,
+        config: Optional[Any] = None,
+        max_retries: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+        step_name: str = "llm_generate_image",
+    ) -> List[bytes]:
+        """Generate images with timeout enforcement, model fallback, and key-pool failover."""
+        return self.generate_images_with_meta(
+            prompt=prompt,
+            reference_images=reference_images,
+            contents=contents,
+            model=model,
+            tier=tier,
+            strict_model=strict_model,
+            aspect_ratio=aspect_ratio,
+            image_size=image_size,
+            background=background,
+            task=task,
+            output_mime_type=output_mime_type,
+            use_interactions=use_interactions,
+            store=store,
+            previous_interaction_id=previous_interaction_id,
+            response_modalities=response_modalities,
+            config=config,
+            max_retries=max_retries,
+            timeout_ms=timeout_ms,
+            step_name=step_name,
+        ).images
+
+    def generate_image(
+        self,
+        prompt: Optional[str] = None,
+        *,
+        reference_images: Optional[Sequence[Any]] = None,
+        contents: Optional[Any] = None,
+        model: Optional[str] = None,
+        tier: str = "image",
+        strict_model: bool = False,
+        aspect_ratio: Optional[str] = "1:1",
+        image_size: Optional[str] = "1K",
+        background: Optional[str] = None,
+        task: Optional[str] = None,
+        output_mime_type: Optional[str] = None,
+        use_interactions: Optional[bool] = None,
+        store: bool = False,
+        previous_interaction_id: Optional[str] = None,
         response_modalities: Optional[List[str]] = None,
         config: Optional[Any] = None,
         max_retries: Optional[int] = None,
@@ -990,10 +1554,19 @@ class LLMClient:
         """Generate a single image and return raw bytes."""
         images = self.generate_images(
             prompt=prompt,
+            reference_images=reference_images,
+            contents=contents,
             model=model,
             tier=tier,
+            strict_model=strict_model,
             aspect_ratio=aspect_ratio,
             image_size=image_size,
+            background=background,
+            task=task,
+            output_mime_type=output_mime_type,
+            use_interactions=use_interactions,
+            store=store,
+            previous_interaction_id=previous_interaction_id,
             response_modalities=response_modalities,
             config=config,
             max_retries=max_retries,
@@ -1001,6 +1574,118 @@ class LLMClient:
             step_name=step_name,
         )
         return images[0]
+
+    def upscale_image(
+        self,
+        image: Any,
+        *,
+        image_size: str = "2K",
+        prompt: Optional[str] = None,
+        output_mime_type: str = "image/png",
+        model: Optional[str] = None,
+        tier: str = "image",
+        strict_model: bool = False,
+        max_retries: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+        step_name: str = "llm_upscale_image",
+    ) -> ImageGenerationResult:
+        """Upscale an image to 2K/4K/8K via Nano Banana 3 (automatically preserves source alpha channel)."""
+        return self.generate_images_with_meta(
+            prompt=prompt,
+            reference_images=[image],
+            model=model,
+            tier=tier,
+            strict_model=strict_model,
+            aspect_ratio=None,
+            image_size=image_size,
+            task="upscale",
+            output_mime_type=output_mime_type,
+            max_retries=max_retries,
+            timeout_ms=timeout_ms,
+            step_name=step_name,
+        )
+
+    def generate_svg_layers(
+        self,
+        prompt: str,
+        *,
+        reference_images: Optional[Sequence[Any]] = None,
+        aspect_ratio: Optional[str] = "1:1",
+        image_size: Optional[str] = "1K",
+        model: Optional[str] = None,
+        tier: str = "image",
+        strict_model: bool = False,
+        max_retries: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+        step_name: str = "llm_generate_svg_layers",
+    ) -> ImageGenerationResult:
+        """Generate an editable layered SVG (`result.svg_bytes` / `result.svg_text`) plus raster preview."""
+        return self.generate_images_with_meta(
+            prompt=prompt,
+            reference_images=reference_images,
+            model=model,
+            tier=tier,
+            strict_model=strict_model,
+            aspect_ratio=aspect_ratio,
+            image_size=image_size,
+            task="svg_layering",
+            max_retries=max_retries,
+            timeout_ms=timeout_ms,
+            step_name=step_name,
+        )
+
+    def decompose_layers(
+        self,
+        image_or_prompt: Any,
+        *,
+        prompt: Optional[str] = None,
+        reference_images: Optional[Sequence[Any]] = None,
+        aspect_ratio: Optional[str] = "1:1",
+        image_size: Optional[str] = "1K",
+        model: Optional[str] = None,
+        tier: str = "image",
+        strict_model: bool = False,
+        max_retries: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+        step_name: str = "llm_decompose_layers",
+    ) -> ImageGenerationResult:
+        """
+        Decompose an existing image (or generate a new scene) into separate full-canvas RGBA PNG layers
+        (clean background layer + transparent foreground object layers).
+        """
+        is_image_input = isinstance(image_or_prompt, (Path, bytes, bytearray)) or (
+            isinstance(image_or_prompt, str) and Path(image_or_prompt).is_file()
+        )
+        if is_image_input:
+            refs = [image_or_prompt]
+            if reference_images:
+                refs.extend(self._normalize_reference_items(reference_images))
+            effective_prompt = (
+                prompt
+                or "Decompose this image into separate full-canvas layers: a clean background layer with occluded areas filled in, plus individual transparent RGBA foreground object layers."
+            )
+            effective_aspect = None if aspect_ratio == "1:1" else aspect_ratio
+        else:
+            refs = reference_images
+            effective_prompt = str(image_or_prompt)
+            if prompt:
+                effective_prompt = f"{effective_prompt}\n{prompt}"
+            effective_aspect = aspect_ratio
+
+        return self.generate_images_with_meta(
+            prompt=effective_prompt,
+            reference_images=refs,
+            model=model,
+            tier=tier,
+            strict_model=strict_model,
+            aspect_ratio=effective_aspect,
+            image_size=image_size,
+            background="transparent",
+            output_mime_type="image/png",
+            max_retries=max_retries,
+            timeout_ms=timeout_ms,
+            step_name=step_name,
+        )
 
     def create_chat(
         self,
