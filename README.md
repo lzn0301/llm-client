@@ -119,3 +119,16 @@ llm-image --refs input.png --task upscale --size 4K --out upscaled_4k.png
 llm-image "Minimalist promo badge with editable text 'ZENIORA'" \
   --task svg_layering --out ./svg_out --prefix badge
 ```
+
+## 全局工具安装与一键同步下游项目 (`llm-sync-all`)
+
+通过 `uv tool` 全局安装可编辑版本后，在任意目录都可直接调用最新版 `llm-image` 与 `llm-sync-all`：
+
+```bash
+# 全局安装（绑定当前仓库源码，后续改代码自动生效）
+uv tool install --editable .
+
+# 当上游 google-genai 等 SDK 有大版本更新时，一键同步同级所有引用 llm-client 的 uv 项目
+llm-sync-all --dry-run
+llm-sync-all
+```

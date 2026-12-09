@@ -886,3 +886,61 @@ def test_cli_nano_banana_3_flags_and_svg_output(tmp_path, monkeypatch):
     assert rc_trans == 0
     assert fake_client.generate_images_with_meta.call_args.kwargs["background"] == "transparent"
     assert fake_client.generate_images_with_meta.call_args.kwargs["image_size"] == "8K"
+
+
+def test_sync_cli_discovery_dry_run_and_execution(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+    from llm_client import sync_cli
+
+    # Create mock workspace with llm-client itself, two consumer projects, and one unrelated project
+    (tmp_path / "llm-client").mkdir()
+    (tmp_path / "llm-client" / "pyproject.toml").write_text('[project]\nname = "llm-client"\n', encoding="utf-8")
+
+    proj_a = tmp_path / "alpha"
+    proj_a.mkdir()
+    (proj_a / "pyproject.toml").write_text('dependencies = ["llm-client>=0.2.0", "google-genai>=2.0"]\n', encoding="utf-8")
+    sp_a = proj_a / ".venv" / "Lib" / "site-packages"
+    (sp_a / "llm_client-0.2.0.dist-info").mkdir(parents=True)
+    (sp_a / "google_genai-3.2.0.dist-info").mkdir(parents=True)
+
+    proj_b = tmp_path / "beta"
+    proj_b.mkdir()
+    (proj_b / "pyproject.toml").write_text('dependencies = ["llm-client>=0.2.0"]\n', encoding="utf-8")
+
+    unrelated = tmp_path / "other"
+    unrelated.mkdir()
+    (unrelated / "pyproject.toml").write_text('dependencies = ["httpx>=0.27"]\n', encoding="utf-8")
+
+    discovered = sync_cli.discover_consumer_projects(tmp_path)
+    assert [p.name for p in discovered] == ["alpha", "beta"]
+
+    # Dry-run should not invoke subprocess and should print discovered versions
+    rc_dry = sync_cli.main(["--root", str(tmp_path), "--dry-run"])
+    assert rc_dry == 0
+    out_dry = capsys.readouterr().out
+    assert "[DRY-RUN] alpha: llm-client=0.2.0, google-genai=3.2.0" in out_dry
+    assert "Summary: 2/2 succeeded, 0 failed." in out_dry
+
+    # Real run invokes uv lock + uv sync with VIRTUAL_ENV stripped; simulate partial failure on beta
+    calls = []
+    monkeypatch.setenv("VIRTUAL_ENV", r"C:\fake\venv")
+    monkeypatch.setattr(sync_cli.shutil, "which", lambda name: name)
+
+    def _fake_run(cmd, cwd, env, capture_output, text, encoding, errors):
+        calls.append((Path(cwd).name, cmd, "VIRTUAL_ENV" in env))
+        if Path(cwd).name == "beta" and cmd[1] == "sync":
+            return SimpleNamespace(returncode=1, stdout="", stderr="simulated sync failure")
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(sync_cli.subprocess, "run", _fake_run)
+    rc_real = sync_cli.main(["--root", str(tmp_path)])
+    assert rc_real == 1
+    assert calls == [
+        ("alpha", ["uv", "lock", "--upgrade-package", "google-genai", "--upgrade-package", "llm-client"], False),
+        ("alpha", ["uv", "sync", "--all-extras"], False),
+        ("beta", ["uv", "lock", "--upgrade-package", "google-genai", "--upgrade-package", "llm-client"], False),
+        ("beta", ["uv", "sync", "--all-extras"], False),
+    ]
+    captured = capsys.readouterr()
+    assert "Summary: 1/2 succeeded, 1 failed." in captured.out
+    assert "simulated sync failure" in captured.err
