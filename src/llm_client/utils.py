@@ -110,6 +110,17 @@ def extract_json_block(text: str) -> Optional[str]:
     except Exception:
         pass
 
+    # If the payload clearly starts as a JSON object/array of objects (e.g. '{"insights": ['
+    # or '[{"id": 1'), do not silently descend into nested child objects when the outer
+    # container is truncated or malformed.
+    if re.match(r'^(?:\{\s*"|\[\s*\{)', inner):
+        try:
+            obj, end_pos = json.JSONDecoder().raw_decode(inner, 0)
+            if isinstance(obj, (dict, list)):
+                return inner[:end_pos]
+        except Exception:
+            return None
+
     decoder = json.JSONDecoder()
     for idx, ch in enumerate(inner):
         if ch not in ("{", "["):

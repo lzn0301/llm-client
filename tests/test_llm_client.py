@@ -944,3 +944,51 @@ def test_sync_cli_discovery_dry_run_and_execution(tmp_path, monkeypatch, capsys)
     captured = capsys.readouterr()
     assert "Summary: 1/2 succeeded, 1 failed." in captured.out
     assert "simulated sync failure" in captured.err
+
+
+def test_extract_json_block_rejects_truncated_root_instead_of_child_dict():
+    truncated_obj = (
+        '{"insights": [{"id": 1, "url": "https://a.com", "title_zh": "ok"}, '
+        '{"id": 2, "title_zh": "cut off mid stream'
+    )
+    assert extract_json_block(truncated_obj) is None
+
+    truncated_arr = '[{"id": 1}, {"id": 2, "name": "unclosed'
+    assert extract_json_block(truncated_arr) is None
+
+
+def test_generate_json_mode_detects_max_tokens_truncation_and_falls_back():
+    client = LLMClient(
+        api_key="test-key",
+        fallback_api_key="",
+        max_retries_per_model=1,
+        retry_backoff_s=0,
+    )
+    mock_genai = MagicMock()
+
+    def _side_effect(model, contents, config):
+        if model == "gemini-4-hydrogen":
+            return _DummyResponse(
+                text='{"insights": [{"id": 1, "title": "truncated',
+                finish_reason="MAX_TOKENS",
+            )
+        return _DummyResponse(
+            text='{"insights": [{"id": 1, "title": "complete"}]}',
+            finish_reason="STOP",
+        )
+
+    mock_genai.models.generate_content.side_effect = _side_effect
+    client.client = mock_genai
+
+    res = client.generate("Return json", tier="flash", json_mode=True)
+    assert res == '{"insights": [{"id": 1, "title": "complete"}]}'
+    called_models = [c.kwargs["model"] for c in mock_genai.models.generate_content.call_args_list]
+    assert called_models == ["gemini-4-hydrogen", "gemini-3.8-flash"]
+
+    # Non-JSON mode with MAX_TOKENS still returns partial text with a warning instead of failing
+    mock_genai.models.generate_content.side_effect = None
+    mock_genai.models.generate_content.return_value = _DummyResponse(
+        text="Partial prose response...",
+        finish_reason="MAX_TOKENS",
+    )
+    assert client.generate("Write prose", tier="flash", json_mode=False) == "Partial prose response..."

@@ -569,7 +569,12 @@ class LLMClient:
         return types.GenerateContentConfig(**config_kwargs)
 
     @staticmethod
-    def _validate_gemini_text_response(response: Any, model_name: str) -> str:
+    def _validate_gemini_text_response(
+        response: Any,
+        model_name: str,
+        *,
+        json_mode: bool = False,
+    ) -> str:
         if response is None:
             raise RuntimeError(f"Empty response object from Gemini model '{model_name}'.")
 
@@ -579,16 +584,30 @@ class LLMClient:
         if candidates:
             candidate = candidates[0]
             finish_reason = getattr(candidate, "finish_reason", None)
+            finish_str = str(finish_reason).upper() if finish_reason is not None else ""
             if (
                 finish_reason
-                and str(finish_reason).upper() not in ("STOP", "FINISH_REASON_UNSPECIFIED", "1", "FINISHREASON.STOP")
+                and finish_str not in ("STOP", "FINISH_REASON_UNSPECIFIED", "1", "FINISHREASON.STOP")
                 and not text
             ):
                 raise RuntimeError(
                     f"Gemini generation stopped with finish_reason='{finish_reason}' on model '{model_name}'."
                 )
+            if "MAX_TOKENS" in finish_str and text:
+                if json_mode:
+                    cleaned = clean_json_text(text) if isinstance(text, str) else ""
+                    try:
+                        json.loads(cleaned)
+                    except Exception:
+                        raise RuntimeError(
+                            f"Gemini JSON output truncated (finish_reason='{finish_reason}') on model '{model_name}'."
+                        )
+                else:
+                    logger.warning(
+                        f"Gemini generation truncated (finish_reason='{finish_reason}') on model '{model_name}'."
+                    )
 
-        if text is None or (isinstance(text, str) and not text.strip() and not candidates):
+        if text is None or (isinstance(text, str) and not text.strip()):
             raise ValueError(f"Empty text received from Gemini model '{model_name}'.")
 
         return text.strip() if isinstance(text, str) else str(text)
@@ -620,7 +639,14 @@ class LLMClient:
                         config=current_cfg,
                     )
                     duration = time.time() - t_start
-                    result_text = self._validate_gemini_text_response(response, model_name)
+                    is_json_response = (
+                        getattr(current_cfg, "response_mime_type", None) == "application/json"
+                    )
+                    result_text = self._validate_gemini_text_response(
+                        response,
+                        model_name,
+                        json_mode=is_json_response,
+                    )
                     self._emit_gemini_usage(
                         step_name=step_name,
                         model=model_name,
